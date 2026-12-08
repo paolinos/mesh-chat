@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build every target the current host can produce, write one ZIP per OS/arch
 # into dist/, and publish a GitHub release once all six archives exist.
-# The tag is always v<version in Cargo.toml> and cannot be overridden.
+# The tag is always v<version in cli_app/Cargo.toml> and cannot be overridden.
 
 usage() {
   cat <<'EOF'
@@ -16,8 +16,8 @@ Options:
   --push-only      Skip builds; publish the existing dist/*.zip files.
   -h, --help       Show this help.
 
-The release tag is derived from the version in Cargo.toml (v<version>).
-Bump Cargo.toml and commit before starting a new release.
+The release tag is derived from the version in cli_app/Cargo.toml (v<version>).
+Bump cli_app/Cargo.toml and commit before starting a new release.
 EOF
 }
 
@@ -46,8 +46,14 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $NO_PUSH -eq 0 || $PUSH_ONLY -eq 0 ]] || die "--no-push and --push-only are mutually exclusive"
 
-VERSION="$(grep -m1 '^version[[:space:]]*=' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
-[[ -n "$VERSION" ]] || die "could not read version from Cargo.toml"
+# Read the version through cargo instead of parsing the TOML: the manifest layout
+# may change (e.g. a future [workspace.package]) but `cargo pkgid` always resolves
+# the effective version of the published package. Cargo.lock must be in sync, which
+# every build below enforces with --locked anyway.
+VERSION="$(cargo pkgid -p mesh-chat 2>/dev/null | sed -e 's/.*@//' -e 's/[[:space:]]*$//')"
+[[ -n "$VERSION" ]] || die "could not read the mesh-chat version (is Cargo.lock in sync, and is cli_app a workspace member?)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+  || die "version '$VERSION' does not look like a semver release number"
 TAG="v${VERSION}"
 
 HOST_OS="$(uname -s)"
@@ -115,11 +121,11 @@ build_target() {
 
   info "building $label ($triple)"
   if [[ -n "$cc" ]]; then
-    if ! env "${cc_var}=${cc}" cargo build --release --locked --target "$triple"; then
+    if ! env "${cc_var}=${cc}" cargo build --release --locked -p mesh-chat --target "$triple"; then
       warn "cargo build failed for $label; skipping"
       return 0
     fi
-  elif ! cargo build --release --locked --target "$triple"; then
+  elif ! cargo build --release --locked -p mesh-chat --target "$triple"; then
     warn "cargo build failed for $label; skipping"
     return 0
   fi
@@ -150,10 +156,10 @@ push_release() {
   done
 
   if command -v git >/dev/null 2>&1 && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-    die "tag $TAG already exists locally; bump the version in Cargo.toml"
+    die "tag $TAG already exists locally; bump the version in cli_app/Cargo.toml"
   fi
   if gh release view "$TAG" >/dev/null 2>&1; then
-    die "release $TAG already exists; bump the version in Cargo.toml"
+    die "release $TAG already exists; bump the version in cli_app/Cargo.toml"
   fi
 
   info "publishing GitHub release $TAG"

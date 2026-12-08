@@ -1,60 +1,19 @@
-mod files;
 mod ui;
-mod worker;
 
-// `database` and `network` live in the core library. Importing them at the crate
-// root keeps the existing `crate::database::…` and `crate::network::…` paths in
-// worker.rs and ui/ working unchanged.
-use mesh_core::{database, network};
+// The whole engine lives in the core library. Importing these at the crate root
+// keeps the existing `crate::database::…`, `crate::network::…`, `crate::worker::…`
+// and `crate::files::…` paths in ui/ working unchanged.
+use mesh_core::{database, files, identity, logging, network, worker};
 
 use std::{
     error::Error,
-    fs::{self, OpenOptions},
-    io::{self, ErrorKind, Write},
-    path::{Path, PathBuf},
+    fs,
+    path::PathBuf,
     time::Duration,
 };
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-
-use libp2p::identity::Keypair;
 use tokio::sync::mpsc;
-use tracing_subscriber::EnvFilter;
 
 const DATA_DIR: &str = "data";
-const IDENTITY_FILE: &str = "identity.key";
-const LOG_FILE: &str = "chat.log";
-
-/// Create a file with owner-only permissions from the start (no write-then-chmod window).
-fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)
-}
-
-/// Load the ed25519 key from `path`, creating it on first run.
-/// The file is authoritative for the PeerId; the database row comes in phase 3.
-fn load_or_create_identity(path: &Path) -> io::Result<Keypair> {
-    match fs::read(path) {
-        Ok(bytes) => Keypair::from_protobuf_encoding(&bytes)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string())),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let keypair = Keypair::generate_ed25519();
-            let bytes = keypair
-                .to_protobuf_encoding()
-                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            write_new_private(path, &bytes)?;
-            Ok(keypair)
-        }
-        Err(error) => Err(error),
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
@@ -97,22 +56,6 @@ fn print_usage() {
     println!("  cargo run -- --data-dir data/bob");
 }
 
-fn init_logging(path: &Path) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(path)?;
-    tracing_subscriber::fmt()
-        .with_writer(file)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_ansi(false)
-        .try_init()
-        .map_err(|error| io::Error::other(error.to_string()))
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let (data_dir, simple) = match parse_args_from(std::env::args()) {
@@ -128,11 +71,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     fs::create_dir_all(&data_dir)?;
-    init_logging(&data_dir.join(LOG_FILE))?;
+    logging::init_logging(&logging::log_path(&data_dir))?;
 
     let username = ui::cli::prompt_username()?;
-    let identity_path = data_dir.join(IDENTITY_FILE);
-    let keypair = load_or_create_identity(&identity_path)?;
+    let identity_path = identity::identity_path(&data_dir);
+    let keypair = identity::load_or_create_identity(&identity_path)?;
 
     let (command_tx, command_rx) = mpsc::channel(64);
     let (event_tx, mut event_rx) = mpsc::channel(128);
@@ -215,24 +158,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_file_is_created_then_reloaded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join(IDENTITY_FILE);
-
-        let first = load_or_create_identity(&path).unwrap();
-        assert!(path.exists());
-        let second = load_or_create_identity(&path).unwrap();
-        assert_eq!(first.public().to_peer_id(), second.public().to_peer_id());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
-
-    #[test]
     fn parses_data_dir_argument() {
         assert_eq!(
             parse_args_from(["mesh-chat".to_string()]),
@@ -261,13 +186,5 @@ mod tests {
             parse_args_from(["mesh-chat".to_string(), "--data-dir".to_string()]),
             Cli::Error(_)
         ));
-    }
-
-    #[test]
-    fn corrupt_identity_file_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(IDENTITY_FILE);
-        fs::write(&path, b"definitely not a protobuf keypair").unwrap();
-        assert!(load_or_create_identity(&path).is_err());
     }
 }

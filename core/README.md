@@ -1,124 +1,160 @@
 # mesh-core
 
-The engine of mesh-chat: **libp2p networking** and **SQLite persistence**, with no
-rendering dependency.
+The engine of mesh-chat: libp2p networking, SQLite persistence, the outbox worker and a
+frontend-facing session facade — with no rendering dependency.
 
 ## Description
 
-`core/` is a Cargo library package (`name = "mesh-core"`, so `use mesh_core::…`) that
-holds everything a mesh-chat frontend needs to talk to peers and to remember what it
-said. It was extracted verbatim from the original single-crate app, so its behaviour is
-unchanged — only its location is new.
+`core/` is a Cargo library package (`name = "mesh-core"`, so `use mesh_core::…`) holding
+everything both frontends share: [`cli_app`](../cli_app/README.md) (terminal) and
+[`web_app`](../web_app/README.md) (desktop). It started as a verbatim extraction of the
+original single-crate app's `network` and `database`, and has since absorbed the worker,
+the file helpers, identity, logging and the new session layer.
 
-- **Two public modules:** [`network`](src/network) (the libp2p swarm) and
-  [`database`](src/database) (chat history, groups, unread markers, outbox).
-- **Rendering-free by design.** 8 dependencies total: `libp2p` 0.57 (`mdns`, `tokio`,
+- **Seven public modules:**
+  [`network`](src/network), [`database`](src/database), [`worker`](src/worker.rs),
+  [`files`](src/files.rs), [`identity`](src/identity.rs), [`logging`](src/logging.rs)
+  and [`session`](src/session).
+- **Rendering-free by design.** 11 runtime dependencies — `libp2p` 0.57 (`mdns`, `tokio`,
   `tcp`, `dns`, `noise`, `yamux`, `identify`, `request-response`, `cbor`, `gossipsub`),
-  `tokio`, `futures`, `serde`, `serde_json`, `tracing`, `rusqlite` (bundled) and
-  `tempfile` for tests. There is no `ratatui`, `crossterm` or terminal type anywhere in
-  here, which is what lets the terminal app and a future desktop app share one engine.
-- **Never depends on `cli_app/`.** Anything a frontend needs is `pub`.
-- **Size:** ~2.3k lines across 6 Rust files and 3 SQL migrations. **28 unit tests**
-  live next to the code they cover (`make core:test`): 10 `database`, 7 `protocol`,
-  6 `network`, 3 `events`, 2 `behaviour`.
+  `tokio`, `futures`, `serde`, `serde_json`, `uuid`, `indexmap`, `tracing`,
+  `tracing-subscriber`, `rusqlite` (bundled), `time` — plus `tempfile` for tests. No
+  `ratatui`, no `crossterm`, no terminal or webview type appears here.
+- **Never depends on a frontend.** Anything a UI needs is `pub`.
+- **Size:** ~5.6k lines across 13 files (including 583 lines of session tests) and 3 SQL
+  migrations. **63 unit tests** (`make core:test`): 16 `session`, 10 `database`,
+  7 `protocol`, 7 `worker`, 6 `network`, 4 `view`, 3 `identity`, 3 `files`, 3 `events`,
+  2 `logging`, 2 `behaviour`.
 
 ## High level architecture
 
-The crate is two independent async owners that communicate with the rest of the program
-only through channels and plain structs. Nothing in here spawns a UI, opens a file
-dialog or knows what a screen is.
+Two independent async owners do the real work; `session` is the single door a frontend
+walks through. Nothing in this crate knows what a screen is.
 
 ```
-            frontend (cli_app worker + UI, or a future desktop app)
-                  │ NetworkCommand                  ▲ NetworkEvent
-                  ▼                                 │
-      ┌───────────────────────┐   shared wire    ┌──┴────────────────────┐
-      │ core::network         │ ◀── types ─────▶ │ core::database        │
-      │ owns the one Swarm    │  (protocol.rs)   │ owns the one          │
-      └───────────┬───────────┘                  │ rusqlite::Connection  │
-                  │                              └──────────┬────────────┘
-        mDNS · Noise/TCP · request-response                 │ migrations 0001–0003
-        gossipsub presence                                  ▼
-                  ▼                                     chat.db
-              LAN peers
+        frontend (cli_app TUI, web_app React)
+              │ Action                        ▲ UiEvent / Snapshot
+              ▼                               │
+      ┌───────────────────────────────────────────────┐
+      │ core::session   State + Effect, serde view     │
+      └───────┬───────────────────────────────┬───────┘
+              │                               │
+      ┌───────▼────────┐  shared wire   ┌─────▼──────────┐
+      │ core::network  │ ◀── types ───▶ │ core::worker   │──▶ core::database ──▶ chat.db
+      │ owns the Swarm │  (protocol.rs) │ owns the one   │      (one SQLite conn)
+      └───────┬────────┘                │ SQLite conn    │
+              │                         └───────┬────────┘
+   mDNS · Noise/TCP · request-response          │ files.rs
+   gossipsub presence                           ▼
+              ▼                            downloads/
+          LAN peers
 ```
+
+### `session` — the frontend contract
+
+[`session/mod.rs`](src/session/mod.rs) is the only module a new frontend should need.
+
+- `Session::start(data_dir, username)` boots identity → swarm → worker, restores
+  `History`, and returns a handle. One task owns the state; commands come in on an
+  unbounded channel, deltas go out on a `broadcast`.
+- `dispatch(Action)` sends work; `snapshot()` pulls the full frame; `subscribe()` gets the
+  `UiEvent` stream; `shutdown()` stops the swarm and the worker with a 2 s timeout each.
+- **`State` is pure.** Its handlers return `Vec<Effect>` (`SaveOutgoing`, `RecordIncoming`,
+  `MarkRead`, `CreateGroup`, `QueueInvite`) and the thin task loop applies them to the
+  `Store`. That is why the whole domain is unit-tested with no swarm and no database.
+- [`session/view.rs`](src/session/view.rs) is the serializable contract: `Snapshot`,
+  `UiEvent`, `Action`, `PeerView`, `MessageView`, `ConversationView`, `GroupView`. Enums
+  are internally tagged (`type`/`kind`) so TypeScript gets a discriminated union; struct
+  fields stay snake_case. **`web_app/src/bridge/types.ts` mirrors this file.**
+- `peer_hue()` reproduces the TUI's FNV-1a colour hash, so a peer keeps the same colour in
+  both apps.
 
 ### `network` — owns the only Swarm
 
-- [`mod.rs`](src/network/mod.rs) — `spawn()` builds the swarm (TCP + Noise + Yamux +
-  DNS) and returns a `NetworkHandle { peer_id, task }`; the single `run_loop` task is the
-  only thing that ever polls it. Inbound: `mpsc::Receiver<NetworkCommand>`. Outbound:
+- [`mod.rs`](src/network/mod.rs) — `spawn()` builds the swarm (TCP + Noise + Yamux + DNS)
+  and returns `NetworkHandle { peer_id, task }`; the single `run_loop` task is the only
+  thing that polls it. Inbound: `mpsc::Receiver<NetworkCommand>`, outbound:
   `mpsc::Sender<NetworkEvent>`.
-  - `NetworkCommand::{SendChat, SendDirect, Shutdown}` — broadcast to all peers, or one
-    request to an explicit recipient list (chat, invite, member update).
+  - `NetworkCommand::{SendChat, SendDirect, Shutdown}`.
   - `NetworkEvent::{PeerDiscovered, PeerExpired, PeerConnected, PeerDisconnected,
     Presence, MessageReceived, MessageAck, GroupInviteReceived, MemberAddedReceived,
     DeliveryReport, Error}`.
-  - **ACK correlation:** every outbound request is remembered as
-    `PendingRequest::Outbox { outbox_id }` (phase 3) or the legacy
-    `Legacy { message_id, peer }` fallback, so a response turns back into the right
-    `DeliveryReport`.
-- [`protocol.rs`](src/network/protocol.rs) — the wire format: `ChatRequest`,
-  `ChatResponse`, `ChatMessage`, `Attachment`, `Presence`, plus the versioned protocol id
-  `/p2p-chat/1.0.0` and the `chat/presence` gossip topic. New fields are added with
-  `#[serde(default)]` so payloads from older peers still deserialize.
-- [`behaviour.rs`](src/network/behaviour.rs) — composes mDNS + identify +
-  request-response + gossipsub into one `ChatBehaviour`.
-- [`events.rs`](src/network/events.rs) — pure, testable helpers: address dedup,
-  `should_initiate_dial` (deterministic so exactly one side dials), `display_name` /
-  `short_peer_id`.
+  - **ACK correlation:** each outbound request is remembered as
+    `PendingRequest::Outbox { outbox_id }` or the legacy `Legacy { message_id, peer }`, so
+    a response becomes the right `DeliveryReport`.
+- [`protocol.rs`](src/network/protocol.rs) — wire types `ChatRequest`, `ChatResponse`,
+  `ChatMessage`, `Attachment`, `Presence`, the protocol id `/p2p-chat/1.0.0` and the
+  `chat/presence` topic. New fields use `#[serde(default)]` so older peers still parse.
+- [`behaviour.rs`](src/network/behaviour.rs) — mDNS + identify + request-response +
+  gossipsub composed into `ChatBehaviour`.
+- [`events.rs`](src/network/events.rs) — pure helpers: address dedup,
+  `should_initiate_dial` (deterministic, so exactly one side dials), `display_name`.
 
-### `database` — owns the only SQLite connection
+### `worker` — owns the only SQLite connection
 
-[`database/mod.rs`](src/database/mod.rs) wraps a single `rusqlite::Connection`. A caller
-must keep exactly one `Database` and drive it from one task (in mesh-chat that task is
-the worker in `cli_app`).
+[`worker.rs`](src/worker.rs) runs `Database` on a blocking task behind a request/reply
+API. A caller keeps one `Store`.
 
-- `open()` runs three migrations inline via `include_str!`: `0001_schema.sql`
-  (`peers`, `messages`, `groups`, `group_members`, `outbox` + indexes),
-  `0002_unread.sql` (`unread_conversations`), `0003_attachments.sql`
-  (`message_attachments`).
-- Writes: `upsert_local_peer`, `set_peer_online`, `insert_incoming_message`,
-  `save_outgoing`, `create_group`, `queue_group_invite`, `apply_group_invite`,
-  `apply_member_added`, `clear_unread`.
-- Outbox lifecycle: `claim_due(now, limit)` → `ack(outbox_id)` /
-  `fail(outbox_id, error)` with exponential, capped backoff; `reset_in_flight_for_peer`
-  and `reset_runtime_state` clear stale presence and in-flight rows at startup.
-- Reads: `history()` returns one `History { peers, messages, groups,
-  pending_message_ids, unread }` snapshot; `insert_incoming_message` dedupes by message
-  id, so a redelivered ACK never creates a duplicate row.
-- Errors: one `DatabaseError` (from `rusqlite`, `serde_json` or `io`) and
-  `database::Result<T>`.
+- `spawn(db_path, data_dir, me, username, network_tx)` opens the database, resets stale
+  presence/in-flight rows, registers the local peer and starts `worker_loop`.
+- Commands: `LoadHistory`, `SaveOutgoing`, `CreateGroup`, `QueueGroupInvite`,
+  `IncomingMessage`, `MarkConversationRead`, `PeerOnline`, `PeerOffline`,
+  `GroupInviteApplied`, `MemberAddedApplied`, `DeliveryReport`, `Shutdown`.
+- `poll_due` claims up to `CLAIM_BATCH = 32` due outbox rows every `POLL_INTERVAL = 500 ms`,
+  sends them, and records `ack`/`fail` (capped exponential backoff, only for online peers).
+- Events out: `WorkerEvent::{PendingChanged, DeliveryFailed, AttachmentsStored}`.
+- `observe_network_event` is fire-and-forget, which is what lets presence flush the outbox.
+
+### `database`, `files`, `identity`, `logging`
+
+- [`database/mod.rs`](src/database/mod.rs) — one `rusqlite::Connection` with
+  `PRAGMA journal_mode = WAL; busy_timeout = 5000`, three `include_str!` migrations
+  (`0001_schema.sql`: `peers`, `messages`, `groups`, `group_members`, `outbox`;
+  `0002_unread.sql`: `unread_conversations`; `0003_attachments.sql`:
+  `message_attachments`), and the outbox lifecycle `claim_due → ack / fail`.
+  `history()` returns one `History { peers, messages, groups, pending_message_ids, unread }`.
+- [`files.rs`](src/files.rs) — `store_incoming_file` (`<YYYYMMDD>_<username>_<filename>`,
+  `unique_path` dedup), `open_with_os`, `MAX_ATTACHMENT_BYTES = 15 MB`.
+- [`identity.rs`](src/identity.rs) — `load_or_create_identity` writes the ed25519 key
+  `0600` in one step; the file is authoritative for the `PeerId`.
+- [`logging.rs`](src/logging.rs) — `init_logging` appends `tracing` output to `chat.log`
+  (honouring `RUST_LOG`) and creates the parent directory, so stdout stays free for the UI.
 
 ### Invariants
 
-1. One `Swarm`, one task polling it (`network::spawn`).
-2. One `rusqlite::Connection`, one owner (`Database`).
-3. Outbox stores one row per **(message, recipient)** so group fan-out is acknowledged
-   individually, and rows are only claimed for peers that are online.
-4. No UI, no terminal, no filesystem writes beyond the `chat.db` path it is given.
+1. One `Swarm`, one task polling it.
+2. One `rusqlite::Connection`, owned by the worker task.
+3. One outbox row per **(message, recipient)**, claimed only for peers that are online.
+4. `State` performs no I/O: it returns `Effect`s and the task loop applies them.
+5. No UI, no terminal, no webview — the only filesystem writes are the key, log, db and
+   downloads under the `data_dir` it is handed.
 
 ## Folder structure
 
 ```
 core/
-├── Cargo.toml                          # package mesh-core; deps via workspace inheritance
+├── Cargo.toml                      # package mesh-core; deps via workspace inheritance
 └── src/
-    ├── lib.rs                          # crate docs + `pub mod database; pub mod network;`
+    ├── lib.rs                      # module list + crate docs
+    ├── session/
+    │   ├── mod.rs                  # Session actor, State, Effect, run_loop   (1261)
+    │   ├── view.rs                 # serde UI contract: Snapshot/UiEvent/Action (273)
+    │   └── tests.rs                # 16 state-machine tests, no I/O             (583)
     ├── network/
-    │   ├── mod.rs                      # swarm task, NetworkCommand/NetworkEvent, ACK correlation
-    │   ├── protocol.rs                 # wire types, protocol id, presence topic
-    │   ├── behaviour.rs                # mDNS + identify + request-response + gossipsub
-    │   └── events.rs                   # pure discovery/dial/naming helpers
-    └── database/
-        ├── mod.rs                      # Database API, migrations, history, outbox
-        └── migration/
-            ├── 0001_schema.sql         # peers, messages, groups, group_members, outbox
-            ├── 0002_unread.sql         # unread_conversations
-            └── 0003_attachments.sql    # message_attachments
+    │   ├── mod.rs                  # swarm task, commands/events, ACK correlation (642)
+    │   ├── protocol.rs             # wire types, protocol id, presence topic      (222)
+    │   ├── behaviour.rs            # mDNS + identify + request-response + gossipsub (83)
+    │   └── events.rs               # pure discovery/dial/naming helpers            (83)
+    ├── database/
+    │   ├── mod.rs                  # Database API, migrations, history, outbox   (1147)
+    │   └── migration/*.sql         # schema, unread, attachments
+    ├── worker.rs                   # Store, worker_loop, poll_due, backoff        (958)
+    ├── files.rs                    # downloads dir, sanitize, open_with_os        (139)
+    ├── identity.rs                 # identity.key load/create, 0600               (90)
+    └── logging.rs                  # chat.log via tracing                         (72)
 ```
 
-Every module carries its own `#[cfg(test)] mod tests`, so tests move with the code.
-Use `make core:build` and `make core:test`; `make test` at the repo root runs this crate
-and the app together. See the [root README](../README.md) for the product and
-[cli_app/README.md](../cli_app/README.md) for the frontend that consumes this library.
+Every module carries its own `#[cfg(test)] mod tests`; `session` keeps its tests in a
+sibling file because they are long. Use `make core:build` and `make core:test`. See the
+[root README](../README.md) for the product, and the two frontend READMEs for what is
+built on top.
