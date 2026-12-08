@@ -1,8 +1,11 @@
-mod database;
 mod files;
-mod network;
 mod ui;
 mod worker;
+
+// `database` and `network` live in the core library. Importing them at the crate
+// root keeps the existing `crate::database::…` and `crate::network::…` paths in
+// worker.rs and ui/ working unchanged.
+use mesh_core::{database, network};
 
 use std::{
     error::Error,

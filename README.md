@@ -22,19 +22,19 @@ Platform notes for released binaries:
 - **Windows (x64 / ARM64):** unsigned executables may trigger a SmartScreen warning.
 
 ```sh
-make build   # cargo build
-make test    # cargo test --all-targets
-make run     # cargo run (full-screen TUI)
+make cli:build   # cargo build --release -p mesh-chat
+make cli:test    # cargo test --all-targets -p mesh-chat
+make cli:run     # cargo run (full-screen TUI)
 ```
 
 You will be asked for a username, then the full-screen UI opens. A real terminal is recommended because the UI uses the alternate screen and raw mode.
 
-`make build` produces an optimized native binary in `target/release/`. Cross-target builds, the release pipeline, tooling requirements and limitations are documented in [Build.md](Build.md).
+`make cli:build` produces an optimized native binary in `target/release/`. Cross-target builds, the release pipeline, tooling requirements and limitations are documented in [Build.md](Build.md).
 
 For a plain line-by-line terminal instead:
 
 ```sh
-make run ARGS="--simple"
+make cli:run ARGS="--simple"
 ```
 
 ### Two instances on one laptop
@@ -43,13 +43,13 @@ Both processes need **different data directories**. Otherwise they load the same
 
 ```sh
 # Terminal 1
-make run ARGS="--data-dir data/alice"
+make cli:run ARGS="--data-dir data/alice"
 
 # Terminal 2
-make run ARGS="--data-dir data/bob"
+make cli:run ARGS="--data-dir data/bob"
 ```
 
-Each directory gets its own `identity.key`, `chat.db` and `chat.log`. Peers should discover each other within a few seconds; type `/users` to see them. On two different laptops the default `make run` is enough.
+Each directory gets its own `identity.key`, `chat.db` and `chat.log`. Peers should discover each other within a few seconds; type `/users` to see them. On two different laptops the default `make cli:run` is enough.
 
 ### Using the TUI
 
@@ -60,7 +60,7 @@ Each directory gets its own `identity.key`, `chat.db` and `chat.log`. Peers shou
 - Incoming messages in a conversation you are not viewing add a yellow `●` to its label in `CHANNELS`/`GROUPS` and in the header tabs. Opening the conversation clears it, even after a restart: unread conversations (with first/last unread timestamps) are stored in SQLite and the row is deleted once read.
 - Mouse support is enabled in the TUI: click an attachment line (`📎 filename → path`) to open it with the OS default application.
 
-The complete `/u` → Tab → username → Tab → send flow is covered end to end in `src/ui/autocomplete_tests.rs`; the unread-marker flow is covered in `src/ui/unread_tests.rs`.
+The complete `/u` → Tab → username → Tab → send flow is covered end to end in `cli_app/src/ui/autocomplete_tests.rs`; the unread-marker flow is covered in `cli_app/src/ui/unread_tests.rs`.
 
 | Command | Effect |
 | --- | --- |
@@ -147,24 +147,27 @@ The outbox stores one row per (message, recipient), so group fan-out is acknowle
 
 ### Folder structure
 
-- `src/main.rs` — CLI arguments, identity loading, logging and wiring between the UI, network and database worker.
-- `src/files.rs` — downloads folder management, filename sanitization/deduplication and OS file opening.
-- `src/network/`
+- `cli_app/src/main.rs` — CLI arguments, identity loading, logging and wiring between the UI, network and database worker.
+- `cli_app/src/files.rs` — downloads folder management, filename sanitization/deduplication and OS file opening.
+- `core/src/lib.rs` — the engine crate (`mesh-core`): `pub mod network` and `pub mod database`, with no rendering dependency.
+- `core/src/network/`
   - `mod.rs` — swarm task, network commands/events, peer map and direct sends with ACK correlation.
   - `behaviour.rs` — mDNS, identify, request-response and gossipsub composition.
   - `events.rs` — swarm and behaviour events mapped to app-level network events.
   - `protocol.rs` — wire types for chat, presence, group invites and ACKs.
-- `src/database/`
+- `core/src/database/`
   - `mod.rs` — SQLite schema setup and the only connection to `chat.db`, owned by the worker.
   - `migration/0001_schema.sql` — table and index definitions.
-- `src/worker.rs` — `Store` request/reply API, outbox poll loop, retry backoff and event mirroring.
-- `src/ui/`
+- `cli_app/src/worker.rs` — `Store` request/reply API, outbox poll loop, retry backoff and event mirroring.
+- `cli_app/src/ui/`
   - `mod.rs` — UI event loop, action dispatch and routing of network/worker events into app state.
   - `cli.rs` — plain line-by-line prompt (`--simple`), kept as a fallback.
   - `app.rs` — state: peers, groups, conversations, pending ack map, stable colors, history restoration and RAII terminal guard.
   - `input.rs` — key handling, command parser and channel navigation.
   - `render.rs` — ratatui layout and tests using `TestBackend`.
-- `Cargo.toml` — crate metadata and dependencies; `Makefile` — `build`, `run`, `test` and convenience targets.
+- `core/Cargo.toml` and `cli_app/Cargo.toml` — package metadata and dependencies (inherited from the root workspace); root `Cargo.toml` — workspace members, shared `[workspace.dependencies]` and the release profile; `Makefile` — `cli:build`, `cli:run`, `cli:test`, `core:build`, `core:test`.
+- `core/README.md` — the engine crate: libp2p networking and SQLite persistence, architecture and folder structure.
+- `cli_app/README.md` — the terminal frontend: startup wiring, worker/outbox loop, UI modules and folder structure.
 
 ## What is implemented
 

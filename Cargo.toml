@@ -1,13 +1,23 @@
-[package]
-name = "mesh-chat"
-version = "0.1.0"
-edition = "2021"
+[workspace]
+members = ["cli_app", "core"]
+resolver = "2"
 
-[dependencies]
+# Used for every release binary on every OS and architecture.
+# Profiles live in the workspace root: cargo rejects them in member manifests.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Shared by every member so cli_app and core never disagree on a version.
+[workspace.dependencies]
+mesh-core = { path = "core", version = "0.1.0" }
 tokio = { version = "1", features = ["full"] }
 libp2p = { version = "0.57", features = [
   "mdns", "tokio", "tcp", "dns", "noise", "yamux",
-  "identify", "request-response", "gossipsub", "cbor"
+  "identify", "request-response", "cbor", "gossipsub"
 ] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -21,14 +31,4 @@ ratatui-textarea = "0.9.4"
 indexmap = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 time = { version = "0.3", features = ["local-offset"] }
-
-[dev-dependencies]
 tempfile = "3"
-
-# Used for every release binary on every OS and architecture.
-[profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

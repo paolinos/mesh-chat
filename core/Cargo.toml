@@ -1,0 +1,17 @@
+[package]
+name = "mesh-core"
+version = "0.1.0"
+edition = "2021"
+description = "libp2p networking and SQLite persistence shared by every mesh-chat frontend"
+
+[dependencies]
+libp2p.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

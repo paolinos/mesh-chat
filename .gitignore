@@ -1,8 +1,8 @@
 # Cargo build artifacts
-/target/
+**/target/
 
 # Runtime data: identity key, logs, and SQLite database
-/data/
+**/data/
 
 # Release archives produced by scripts/release.sh
 /dist/
